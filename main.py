@@ -5,6 +5,8 @@ from functions import *
 from rotation import *
 from camera import Camera
 from physics import rk4_step, DT
+from trails import (make_trails, append_positions, clear_trails, trail_lines,
+                    default_base_color, shade_for_charge, edge_colors)
 
 pygame.init()
 
@@ -18,7 +20,7 @@ PIXELS_PER_UNIT = 100  # projected unit coordinates -> screen pixels
 # Simulated seconds per real second (1.0 = real time, 0.1 = 10x slower).
 # Only scales the time fed to the accumulator; the integrator step DT is unchanged.
 # Changed only by the [ and ] keys, clamped to the range below.
-time_scale = 0.1
+time_scale = 1
 TIME_SCALE_MIN = 0.05
 TIME_SCALE_MAX = 8.0
 paused = False  # toggled only by space
@@ -29,19 +31,20 @@ MAX_STEPS_PER_FRAME = 10
 DEBUG = False
 
 # Fixed eye-to-glass distances for the projection (NOT the camera's position)
-Z_DIST = 20
-W_DIST = 20
+Z_DIST = 100
+W_DIST = 100
 MAX_SCALE = 4                          # largest per-axis zoom allowed before an object is culled
 NEAR_CLIP_MARGIN = Z_DIST / MAX_SCALE  # object is culled when (Z_DIST - z) or (W_DIST - w) drops below this
+TRAIL_MIN_DENOMINATOR = 0.5  # trails are never culled: (dist - coord) is clamped to this instead, so they collapse toward the centre past the plane
 
-MOVE_SPEED = 3             # world units per second
+MOVE_SPEED = 6             # world units per second
 KEY_ROT_SPEED = 1.5        # radians per second
 MOUSE_SENSITIVITY = 0.001  # radians per pixel of mouse movement
 OBJECT_SPIN = 0            # fixed rotation angle applied to every object each frame (does not accumulate); 0 = off
 #the lower ends and higher ends of wall per axis
 WALL_LO = 0
-WALL_HI = 10
-MAX_HI = 15 #the higher_end of wall can't grow past this
+WALL_HI = 50
+MAX_HI = 50 #the higher_end of wall can't grow past this
 
 E=1#softening term
 # ---------- setup ----------
@@ -52,24 +55,37 @@ pygame.mouse.set_visible(False)
 pygame.event.set_grab(True)  # keep the cursor inside the window for mouse look
 
 # ---------- scene ----------
-tesseracts = [Tesseract(1, 2, 3, 1), Tesseract(6, 4, 3, 6),Tesseract(5,1,6,2)]
-masses = np.array([5.0, 10.5,30.0])
-charges = np.array([1.0, 1.0,-1.0])
+tesseracts = [Tesseract(1, 2, 3, 1), Tesseract(6, 4, 3, 6),Tesseract(5,1,6,2),Tesseract(0,0,0,0)]
+masses = np.array([50.0,10.5,30.0,60.0])
+charges = np.array([1.0, -1.0,-1.0,1.0])
+# Base colour per object. The default is temporary; charge shading is applied on top of it every frame.
+base_colors = [default_base_color(i) for i in range(len(tesseracts))]
+# w colour: grey at w = 0, shifting toward the near/far colours. Temporary defaults; a UI can overwrite these later.
+w_color_span = 10                  # |w| at which the colour is fully shifted
+w_color_neg = (255, 150, 60)       # w < 0 (near)
+w_color_neutral = (128, 128, 128)
+w_color_pos = (80, 200, 255)       # w > 0 (far)
 
 # Starting state. Constants: never modified, reset copies from them.
 INITIAL_POSITIONS = np.array([t.position for t in tesseracts], dtype=float)
 INITIAL_VELOCITIES = np.array([[-1.0, 1.0, 0.0, 4.0],
                                [0.0, -1.0, 0.0, 0.0],
-                               [1.2,3.0,1.0,4.2]])
+                               [1.2,3.0,1.0,4.2],
+                               [1.0,0.5,0.7,1.0]])
 
 # Live physics state, written only by the physics step (and reset). The view loop only reads positions.
 positions = INITIAL_POSITIONS.copy()
 velocities = INITIAL_VELOCITIES.copy()
 
+# Trail history in world space, one point per physics step. Written only after the physics step (and reset).
+trails = make_trails(len(tesseracts))
+append_positions(trails, positions)
+show_trails = True
+
 # Fixed per-object geometry: vertex offsets from the object's centre, and the edges between them.
 tesseracts_model_vertices = [np.asarray(t.vertices) for t in tesseracts]
 half_sides = np.array([half_side(v) for v in tesseracts_model_vertices])
-tesseracts_edges = [edge_list(t.vertices) for t in tesseracts]
+tesseracts_edges = [np.array(edge_list(t.vertices)) for t in tesseracts]  # (E, 2) arrays, edge_colors indexes the columns
 
 # ---------- camera ----------
 camera = Camera()
@@ -84,6 +100,7 @@ running = True
 accumulator = 0.0  # simulated seconds the physics still owes
 sim_time = 0.0     # simulated seconds since the last reset
 wall_on = True
+collisions_on = True
 lo = WALL_LO
 hi = WALL_HI
 message_text = ""
@@ -112,6 +129,8 @@ while running:
             # reset: scene, simulation clock and camera back to their starting state
             positions = INITIAL_POSITIONS.copy()
             velocities = INITIAL_VELOCITIES.copy()
+            clear_trails(trails)
+            append_positions(trails, positions)
             accumulator = 0.0
             sim_time = 0.0
             paused = False  # speed (time_scale) is kept
@@ -123,6 +142,7 @@ while running:
             lo = WALL_LO
             hi = WALL_HI
             wall_on = True
+            collisions_on = True
             #resets any message
             message_text = ""
             message_expires = 0
@@ -137,6 +157,10 @@ while running:
             elif event.key == pygame.K_n and paused:
                 accumulator += DT  # owe exactly one step
                 step_once = True
+            elif event.key == pygame.K_g:
+                show_trails = not show_trails
+            elif event.key == pygame.K_b:
+                collisions_on = not collisions_on
         if event.type == pygame.KEYDOWN:
             if event.key == pygame.K_t:
                 if wall_on:
@@ -209,22 +233,30 @@ while running:
     # Runs when not paused, or when paused with a single step requested (N).
     steps = 0
     frame_hits = []
+    collision_hits = []
     if not paused or step_once:
         while accumulator >= DT and steps < MAX_STEPS_PER_FRAME:
             positions, velocities = rk4_step(positions, velocities, masses, DT, charges,E)
+            # collisions run once per step, after the integrator (never inside the RK4 stages), and before the walls
+            if collisions_on:
+                positions,velocities, step_hits = resolve_collisions(positions, velocities, masses, half_sides)
+                collision_hits.extend(step_hits)
             if wall_on:
                 positions,velocities,hits = apply_walls(positions,velocities,half_sides,lo,hi)
                 frame_hits.extend(hits)
+            append_positions(trails, positions)  # after the walls, so the trail shows where the object really is
             accumulator -= DT
             sim_time += DT
             steps += 1
         if accumulator >= DT:
             accumulator = 0.0  # stopped by the step cap, not by running out of owed time: drop the backlog
 
-    if frame_hits:
+    if frame_hits or collision_hits:
         parts = []
         for i, a, side in frame_hits:
             parts.append(f"obj {i+1} {'+' if side > 0 else '-'}{'xyzw'[a]}")
+        for i, j, a in collision_hits:
+            parts.append(f"obj {i+1} x obj {j+1} ({'xyzw'[a]})")
         message_text = "hit: " + ", ".join(parts)
         message_expires = pygame.time.get_ticks() + 1500
 
@@ -242,6 +274,7 @@ while running:
     # positions and the model vertices are the permanent copies.
     # Everything computed here is rebuilt every frame and never written back.
     projected_tesseracts = []
+    camera_space_w = []  # per object, the w of each vertex in camera space (used for edge colour)
     for i, model_vertices in enumerate(tesseracts_model_vertices):
         world_position = positions[i]
         spun_vertices = double_rotation(rotate_yz, rotate_zw, OBJECT_SPIN, OBJECT_SPIN, model_vertices)
@@ -253,15 +286,24 @@ while running:
         camera_space_vertices = view_vertices + view_position
 
         # project() returns None when the object is too close and gets culled
+        camera_space_w.append(camera_space_vertices[:, 3])
         projected_tesseracts.append(project(camera_space_vertices, W_DIST, Z_DIST, NEAR_CLIP_MARGIN))
 
     # ---------- drawing ----------
     screen.fill((0, 0, 0))
-    for edges, projected in zip(tesseracts_edges, projected_tesseracts):
+    # trails first, so the objects are drawn on top
+    if show_trails:
+        object_colors = [shade_for_charge(base_colors[i], charges[i]) for i in range(len(tesseracts))]
+        for start, end, color in trail_lines(trails, object_colors, camera_position, camera_orientation,
+                                             W_DIST, Z_DIST, TRAIL_MIN_DENOMINATOR,
+                                             PIXELS_PER_UNIT, SCREEN_CENTER):
+            pygame.draw.line(screen, color, start, end)
+    for edges, projected, w_values in zip(tesseracts_edges, projected_tesseracts, camera_space_w):
         if projected is not None:
             screen_points = projected * PIXELS_PER_UNIT + SCREEN_CENTER
-            for a, b in edges:
-                pygame.draw.line(screen, "gray", screen_points[a], screen_points[b])
+            colors = edge_colors(w_values, edges, w_color_span, w_color_neg, w_color_neutral, w_color_pos)
+            for (a, b), color in zip(edges, colors):
+                pygame.draw.line(screen, color, screen_points[a], screen_points[b])
     # on-screen text, drawn last so it sits on top of the objects
     sim_time_text = font.render(f"sim time {sim_time:.1f} s", True, (255, 255, 255))
     screen.blit(sim_time_text, (10, 10))
@@ -269,6 +311,8 @@ while running:
     screen.blit(font.render(speed_label, True, (255, 255, 255)), (260, 10))
     status = f"walls: ON [{lo}, {hi}]" if wall_on else "walls: OFF"
     screen.blit(font.render(status, True, (255, 255, 255)), (10, 40))
+    screen.blit(font.render(f"trails: {'ON' if show_trails else 'OFF'} (G)", True, (255, 255, 255)), (260, 40))
+    screen.blit(font.render(f"collisions: {'ON' if collisions_on else 'OFF'} (B)", True, (255, 255, 255)), (500, 10))
     if pygame.time.get_ticks() < message_expires:
         message = font.render(message_text, True, (255, 255, 255))
         screen.blit(message, (10, 70))
